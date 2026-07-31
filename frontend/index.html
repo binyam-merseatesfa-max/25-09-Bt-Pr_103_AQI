@@ -1,0 +1,77 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Air Quality &amp; Allergy Index</title>
+  <link rel="stylesheet" href="style.css" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet" />
+</head>
+<body>
+  <div class="app">
+    <header class="hero">
+      <div class="hero-inner">
+        <div class="brand">
+          <span class="brand-mark" aria-hidden="true">
+            <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M12 2a8 8 0 0 0-8 8c0 5 8 12 8 12s8-7 8-12a8 8 0 0 0-8-8z"/>
+              <circle cx="12" cy="10" r="3"/>
+            </svg>
+          </span>
+          <div>
+            <h1>Air Quality &amp; Allergy Index </h1>
+            <p class="subtitle">A clear, color-coded view of the air you breathe.</p>
+          </div>
+        </div>
+        <div class="city-select">
+          <label for="city">City</label>
+          <select id="city" disabled>
+            <option>Loading…</option>
+          </select>
+        </div>
+      </div>
+    </header>
+
+    <main id="content" class="content">
+      <div class="state state-loading">Loading cities…</div>
+    </main>
+
+    <section class="wishlist-section" aria-labelledby="wishlist-title">
+      <div class="wishlist-box">
+        <h2 id="wishlist-title">Suggest a city</h2>
+        <p class="wishlist-hint">Which city would you like to see added in the future?</p>
+        <form id="wishlist-form" class="wishlist-form">
+          <input
+            type="text"
+            id="wishlist-input"
+            class="wishlist-input"
+            placeholder="City, Country — e.g. Paris, France"
+            maxlength="50"
+            autocomplete="off"
+            aria-label="City name"
+            required
+          />
+          <button type="submit" class="wishlist-submit">Submit</button>
+        </form>
+        <p id="wishlist-msg" class="wishlist-msg" role="status" aria-live="polite"></p>
+      </div>
+
+      <div class="leaderboard-box">
+        <h2>Top requested cities</h2>
+        <p class="leaderboard-sub">Cities that might be added soon, ranked by visitor requests.</p>
+        <ol id="leaderboard-list" class="leaderboard-list">
+          <li class="leaderboard-empty">No requests yet — be the first!</li>
+        </ol>
+      </div>
+    </section>
+
+    <footer class="footer">
+      <span>Data: <a href="https://open-meteo.com/" target="_blank" rel="noopener">Open-Meteo</a> · European AQI</span>
+    </footer>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>

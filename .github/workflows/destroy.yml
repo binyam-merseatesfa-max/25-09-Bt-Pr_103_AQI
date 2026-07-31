@@ -1,0 +1,148 @@
+name: Destroy
+
+on:
+  workflow_dispatch:
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  destroy:
+    name: Tear down all AWS resources
+    runs-on: ubuntu-22.04
+    environment:
+      name: production
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v5
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_TO_ASSUME }}
+          aws-region: ${{ vars.AWS_REGION || 'eu-central-1' }}
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.10.0"
+
+      - name: Terraform Init
+        working-directory: terraform
+        run: terraform init -input=false
+
+      # After a partial/failed destroy, AWS resources can survive in AWS
+      # while being gone from Terraform state. A subsequent destroy then
+      # has nothing in state to destroy and exits without cleaning up the
+      # orphans. Import them back into state first so destroy can remove them.
+      - name: Import orphaned resources into Terraform state
+        working-directory: terraform
+        env:
+          AWS_REGION: ${{ vars.AWS_REGION || 'eu-central-1' }}
+        run: |
+          set +e  # each import is independent — failures are expected if the resource doesn't exist
+          PROJECT="bt-aqi"
+
+          # S3 frontend bucket
+          if aws s3api head-bucket --bucket "${PROJECT}-frontend" 2>/dev/null; then
+            echo "Importing S3 bucket ${PROJECT}-frontend…"
+            terraform import aws_s3_bucket.frontend "${PROJECT}-frontend" 2>&1 || echo "(already in state or import failed)"
+          fi
+
+          # DynamoDB cache table
+          if aws dynamodb describe-table --table-name "${PROJECT}-cache" >/dev/null 2>&1; then
+            echo "Importing DynamoDB table ${PROJECT}-cache…"
+            terraform import aws_dynamodb_table.cache "${PROJECT}-cache" 2>&1 || echo "(already in state or import failed)"
+          fi
+
+          # IAM Lambda role
+          if aws iam get-role --role-name "${PROJECT}-lambda-role" >/dev/null 2>&1; then
+            echo "Importing IAM role ${PROJECT}-lambda-role…"
+            terraform import aws_iam_role.lambda "${PROJECT}-lambda-role" 2>&1 || echo "(already in state or import failed)"
+          fi
+
+          # CloudFront origin access control — name-based, must list and match
+          OAC_ID=$(aws cloudfront list-origin-access-controls \
+            --query "OriginAccessControlList.Items[?Name=='${PROJECT}-s3-oac'].Id" \
+            --output text 2>/dev/null)
+          if [ -n "$OAC_ID" ] && [ "$OAC_ID" != "None" ]; then
+            echo "Importing CloudFront OAC ${PROJECT}-s3-oac (id: $OAC_ID)…"
+            terraform import aws_cloudfront_origin_access_control.s3 "$OAC_ID" 2>&1 || echo "(already in state or import failed)"
+          fi
+
+          # API Gateway HTTP API
+          API_ID=$(aws apigatewayv2 get-apis \
+            --query "Items[?Name=='${PROJECT}-api'].ApiId" \
+            --output text 2>/dev/null)
+          if [ -n "$API_ID" ] && [ "$API_ID" != "None" ]; then
+            echo "Importing API Gateway ${PROJECT}-api (id: $API_ID)…"
+            terraform import aws_apigatewayv2_api.http "$API_ID" 2>&1 || echo "(already in state or import failed)"
+          fi
+
+          # Lambda function
+          if aws lambda get-function --function-name "${PROJECT}-api" >/dev/null 2>&1; then
+            echo "Importing Lambda function ${PROJECT}-api…"
+            terraform import aws_lambda_function.api "${PROJECT}-api" 2>&1 || echo "(already in state or import failed)"
+          fi
+
+          # CloudFront distribution — match by comment (contains project name).
+          # Without this import, terraform destroy skips the distribution
+          # (it's not in state) and leaves it orphaned in AWS.
+          DIST_IDS=$(aws cloudfront list-distributions \
+            --query "DistributionList.Items[?Comment=='${PROJECT} frontend + API proxy'].Id" \
+            --output text 2>/dev/null || echo "")
+          if [ -n "$DIST_IDS" ] && [ "$DIST_IDS" != "None" ]; then
+            DIST_ID=$(echo "$DIST_IDS" | tr '\t' '\n' | head -1)
+            DIST_COUNT=$(echo "$DIST_IDS" | tr '\t' '\n' | grep -c . || true)
+            echo "Found $DIST_COUNT CloudFront distribution(s) matching comment"
+            echo "Importing CloudFront distribution (id: $DIST_ID)…"
+            terraform import aws_cloudfront_distribution.cdn "$DIST_ID" 2>&1 || echo "(already in state or import failed)"
+            if [ "$DIST_COUNT" -gt 1 ]; then
+              echo "WARN: $DIST_COUNT distributions found — only importing the first. Orphans must be deleted manually in the AWS console."
+            fi
+          fi
+
+          echo "Import reconciliation complete."
+
+      # A previous failed run can leave a stale state lock in S3, blocking
+      # all subsequent terraform commands. Try the destroy first; if it hits
+      # a lock error, extract the lock ID from the error, force-unlock, then
+      # retry the destroy.
+      - name: Terraform Destroy (with auto-unlock retry)
+        working-directory: terraform
+        run: |
+          set +e
+          terraform destroy -auto-approve -input=false 2>&1 | tee /tmp/destroy.log
+          EXIT_CODE=${PIPESTATUS[0]}
+          if [ "$EXIT_CODE" -eq 0 ]; then
+            echo "Destroy succeeded."
+            exit 0
+          fi
+          if grep -q "Error acquiring the state lock" /tmp/destroy.log; then
+            LOCK_ID=$(grep -oP 'ID:\s+\K[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}' /tmp/destroy.log | head -1)
+            if [ -n "$LOCK_ID" ]; then
+              echo "Found stale lock ID: $LOCK_ID — force-unlocking…"
+              terraform force-unlock -force "$LOCK_ID"
+              echo "Retrying destroy…"
+              terraform destroy -auto-approve -input=false
+              exit $?
+            fi
+          fi
+          echo "Destroy failed for a non-lock reason — see log above."
+          exit "$EXIT_CODE"
+
+      - name: Summary
+        run: |
+          echo "All Terraform-managed resources have been destroyed:"
+          echo "  - Lambda function (bt-aqi-api)"
+          echo "  - API Gateway"
+          echo "  - CloudFront distribution"
+          echo "  - S3 frontend bucket"
+          echo "  - DynamoDB cache table"
+          echo "  - IAM roles and policies"
+          echo ""
+          echo "The stale KMS key will be auto-deleted by AWS after its"
+          echo "pending-deletion window expires. No action needed."
+          echo ""
+          echo "To redeploy: run the Deploy workflow (push to main or"
+          echo "trigger it manually). It will recreate everything fresh."

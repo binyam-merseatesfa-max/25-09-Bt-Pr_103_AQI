@@ -1,0 +1,14 @@
+# Lambda image for AWS deployment.
+# Uses AWS's Python 3.13 base image with the Lambda Runtime Interface Client.
+FROM public.ecr.aws/lambda/python:3.13
+
+# Install deps into the Lambda task root
+COPY requirements.txt ${LAMBDA_TASK_ROOT}/
+RUN pip install --no-cache-dir -r ${LAMBDA_TASK_ROOT}/requirements.txt
+
+# Copy backend only — frontend is served from S3+CloudFront, not Lambda
+COPY backend/ ${LAMBDA_TASK_ROOT}/backend/
+COPY pytest.ini ${LAMBDA_TASK_ROOT}/
+
+# Lambda handler: backend.lambda_handler.handler
+CMD ["backend.lambda_handler.handler"]

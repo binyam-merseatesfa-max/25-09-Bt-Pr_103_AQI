@@ -1,0 +1,12 @@
+# Local dev: backend + frontend served together on http://localhost:8000
+# Usage: docker compose up --build
+services:
+  api:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile
+    ports:
+      - "8000:8000"
+    environment:
+      - PYTHONUNBUFFERED=1
+    restart: unless-stopped

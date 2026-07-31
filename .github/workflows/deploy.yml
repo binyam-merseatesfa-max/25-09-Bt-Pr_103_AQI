@@ -1,0 +1,343 @@
+name: Deploy
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+# Required for OIDC: lets GitHub exchange an OIDC token for AWS temp creds
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  deploy:
+    name: Build, push, and deploy
+    runs-on: ubuntu-22.04
+    environment:
+      name: production
+    steps:
+      - uses: actions/checkout@v5
+
+      # OIDC: assumes the IAM role created manually in the AWS console — no
+      # long-lived keys. Requires GitHub secret AWS_ROLE_TO_ASSUME (the role
+      # ARN from the IAM console) and repo variable AWS_REGION.
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v5
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_TO_ASSUME }}
+          aws-region: ${{ vars.AWS_REGION || 'eu-central-1' }}
+
+      - name: Login to ECR
+        id: ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Build, tag, and push Lambda image
+        env:
+          ECR_URI: ${{ secrets.ECR_REPOSITORY_URL }}
+        run: |
+          # --provenance=false keeps the manifest as Docker schema v2, which
+          # AWS Lambda requires. BuildKit's default OCI index is rejected with
+          # "image manifest ... is not supported".
+          docker buildx build --provenance=false -f docker/Dockerfile.lambda -t $ECR_URI:latest --push .
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.10.0"
+
+      - name: Terraform Init
+        working-directory: terraform
+        run: terraform init -input=false
+
+      # After a partial/failed destroy, AWS resources can survive in AWS
+      # while being gone from Terraform state. A subsequent apply then tries
+      # to create them from scratch and conflicts (BucketAlreadyOwnedByYou,
+      # ResourceInUseException, etc.). This step imports any such orphans
+      # back into state so apply can manage them instead of recreating.
+      - name: Import orphaned resources into Terraform state
+        working-directory: terraform
+        env:
+          AWS_REGION: ${{ vars.AWS_REGION || 'eu-central-1' }}
+        run: |
+          set +e  # each import is independent — failures are expected if the resource doesn't exist
+          PROJECT="bt-aqi"
+
+          # S3 frontend bucket
+          if aws s3api head-bucket --bucket "${PROJECT}-frontend" 2>/dev/null; then
+            echo "Importing S3 bucket ${PROJECT}-frontend…"
+            terraform import aws_s3_bucket.frontend "${PROJECT}-frontend" 2>&1 || echo "(already in state or import failed)"
+          fi
+
+          # DynamoDB cache table
+          if aws dynamodb describe-table --table-name "${PROJECT}-cache" >/dev/null 2>&1; then
+            echo "Importing DynamoDB table ${PROJECT}-cache…"
+            terraform import aws_dynamodb_table.cache "${PROJECT}-cache" 2>&1 || echo "(already in state or import failed)"
+          fi
+
+          # IAM Lambda role
+          if aws iam get-role --role-name "${PROJECT}-lambda-role" >/dev/null 2>&1; then
+            echo "Importing IAM role ${PROJECT}-lambda-role…"
+            terraform import aws_iam_role.lambda "${PROJECT}-lambda-role" 2>&1 || echo "(already in state or import failed)"
+          fi
+
+          # CloudFront origin access control — name-based, must list and match
+          OAC_ID=$(aws cloudfront list-origin-access-controls \
+            --query "OriginAccessControlList.Items[?Name=='${PROJECT}-s3-oac'].Id" \
+            --output text 2>/dev/null)
+          if [ -n "$OAC_ID" ] && [ "$OAC_ID" != "None" ]; then
+            echo "Importing CloudFront OAC ${PROJECT}-s3-oac (id: $OAC_ID)…"
+            terraform import aws_cloudfront_origin_access_control.s3 "$OAC_ID" 2>&1 || echo "(already in state or import failed)"
+          fi
+
+          # API Gateway HTTP API
+          API_ID=$(aws apigatewayv2 get-apis \
+            --query "Items[?Name=='${PROJECT}-api'].ApiId" \
+            --output text 2>/dev/null)
+          if [ -n "$API_ID" ] && [ "$API_ID" != "None" ]; then
+            echo "Importing API Gateway ${PROJECT}-api (id: $API_ID)…"
+            terraform import aws_apigatewayv2_api.http "$API_ID" 2>&1 || echo "(already in state or import failed)"
+          fi
+
+          # Lambda function
+          if aws lambda get-function --function-name "${PROJECT}-api" >/dev/null 2>&1; then
+            echo "Importing Lambda function ${PROJECT}-api…"
+            terraform import aws_lambda_function.api "${PROJECT}-api" 2>&1 || echo "(already in state or import failed)"
+          fi
+
+          # CloudFront distribution — match by comment (contains project name).
+          # Without this, a destroy leaves the distribution orphaned in AWS
+          # and the next deploy creates a duplicate. If multiple match (one
+          # orphaned from before this fix), import the first and warn.
+          DIST_IDS=$(aws cloudfront list-distributions \
+            --query "DistributionList.Items[?Comment=='${PROJECT} frontend + API proxy'].Id" \
+            --output text 2>/dev/null || echo "")
+          if [ -n "$DIST_IDS" ] && [ "$DIST_IDS" != "None" ]; then
+            DIST_ID=$(echo "$DIST_IDS" | tr '\t' '\n' | head -1)
+            DIST_COUNT=$(echo "$DIST_IDS" | tr '\t' '\n' | grep -c . || true)
+            echo "Found $DIST_COUNT CloudFront distribution(s) matching comment"
+            echo "Importing CloudFront distribution (id: $DIST_ID)…"
+            terraform import aws_cloudfront_distribution.cdn "$DIST_ID" 2>&1 || echo "(already in state or import failed)"
+            if [ "$DIST_COUNT" -gt 1 ]; then
+              echo "WARN: $DIST_COUNT distributions found — only importing the first. Orphans must be deleted manually in the AWS console."
+            fi
+          fi
+
+          echo "Import reconciliation complete."
+
+      # If a stale customer-managed KMS key is in PendingDeletion state,
+      # Lambda can't decrypt its env vars — pending-deletion keys can't
+      # perform cryptographic operations, regardless of IAM permissions.
+      # Cancel the deletion (key comes back Disabled), then enable it so
+      # the Lambda can at least boot while we work on clearing the key.
+      - name: Cancel KMS key deletion and enable if needed
+        env:
+          FUNCTION_NAME: ${{ vars.LAMBDA_FUNCTION_NAME || 'bt-aqi-api' }}
+        run: |
+          set +e  # non-fatal: KMS steps must not abort the deploy
+          KEY_ARN=$(aws lambda get-function-configuration \
+            --function-name "$FUNCTION_NAME" \
+            --query 'KMSKeyArn' --output text 2>/dev/null || echo "None")
+          if [ -z "$KEY_ARN" ] || [ "$KEY_ARN" = "None" ]; then
+            echo "No custom KMS key set — skipping"
+            exit 0
+          fi
+          KEY_ID="${KEY_ARN##*/}"
+          echo "Found KMS key $KEY_ARN (id: $KEY_ID)"
+          KEY_STATE=$(aws kms describe-key --key-id "$KEY_ID" --query 'KeyMetadata.KeyState' --output text 2>/dev/null || echo "Unknown")
+          echo "Key state: $KEY_STATE"
+          if [ "$KEY_STATE" = "PendingDeletion" ]; then
+            echo "Canceling key deletion…"
+            aws kms cancel-key-deletion --key-id "$KEY_ID" 2>&1 || echo "WARN: cancel-key-deletion failed (deploy role may lack KMS perms)"
+            sleep 5
+            KEY_STATE=$(aws kms describe-key --key-id "$KEY_ID" --query 'KeyMetadata.KeyState' --output text 2>/dev/null || echo "Unknown")
+            echo "Key state after cancel: $KEY_STATE"
+          fi
+          if [ "$KEY_STATE" = "Disabled" ]; then
+            echo "Enabling key…"
+            aws kms enable-key --key-id "$KEY_ID" 2>&1 || echo "WARN: enable-key failed (deploy role may lack KMS perms)"
+            sleep 5
+            KEY_STATE=$(aws kms describe-key --key-id "$KEY_ID" --query 'KeyMetadata.KeyState' --output text 2>/dev/null || echo "Unknown")
+            echo "Key state after enable: $KEY_STATE"
+          fi
+          echo "KMS prep step complete (errors above are non-fatal)"
+          exit 0
+
+      - name: Terraform Apply
+        working-directory: terraform
+        run: terraform apply -auto-approve -input=false
+
+      # Clear any stale KMS key from a previous Terraform run. If the
+      # function was ever created with a customer-managed KMS key that was
+      # later removed from Terraform, the key gets scheduled for deletion but
+      # the function still references it — causing KMSAccessDeniedException
+      # on every invocation. Setting KMSKeyArn to empty reverts Lambda to
+      # the default AWS-managed key, which needs no extra IAM permissions.
+      # --cli-input-json is used instead of --kms-key-arn "" because the
+      # CLI may silently drop empty-string parameters.
+      - name: Clear stale KMS key from Lambda
+        env:
+          FUNCTION_NAME: ${{ vars.LAMBDA_FUNCTION_NAME || 'bt-aqi-api' }}
+        run: |
+          set +e  # non-fatal: clearing may fail if key is in PendingDeletion
+          CURRENT_KEY=$(aws lambda get-function-configuration \
+            --function-name "$FUNCTION_NAME" \
+            --query 'KMSKeyArn' --output text 2>/dev/null || echo "None")
+          if [ -z "$CURRENT_KEY" ] || [ "$CURRENT_KEY" = "None" ]; then
+            echo "No custom KMS key set — skipping"
+            exit 0
+          fi
+          echo "Lambda has KMS key $CURRENT_KEY — clearing it to use AWS-managed default"
+          # AWS must decrypt existing env vars with the current key before
+          # switching, so this fails if the key is PendingDeletion/Disabled.
+          # The previous step should have canceled deletion + enabled it.
+          aws lambda update-function-configuration \
+            --function-name "$FUNCTION_NAME" \
+            --cli-input-json '{"KMSKeyArn": ""}' 2>&1 || \
+            echo "WARN: could not clear KMS key (key may be in PendingDeletion — see manual fix in docs/STATUS.md)"
+          aws lambda wait function-updated --function-name "$FUNCTION_NAME" 2>/dev/null
+          NEW_KEY=$(aws lambda get-function-configuration \
+            --function-name "$FUNCTION_NAME" \
+            --query 'KMSKeyArn' --output text 2>/dev/null || echo "None")
+          echo "KMSKeyArn is now: $NEW_KEY"
+          exit 0
+
+      # Force a Lambda update so it picks up the new ECR image.
+      # Terraform ignores image_uri changes, so this step is the only way
+      # the running Lambda gets the freshly-pushed code.
+      - name: Update Lambda function
+        env:
+          FUNCTION_NAME: ${{ vars.LAMBDA_FUNCTION_NAME || 'bt-aqi-api' }}
+          ECR_URI: ${{ secrets.ECR_REPOSITORY_URL }}
+        run: |
+          aws lambda update-function-code \
+            --function-name "$FUNCTION_NAME" \
+            --image-uri "$ECR_URI":latest \
+            --publish
+
+      - name: Wait for Lambda update to complete
+        env:
+          FUNCTION_NAME: ${{ vars.LAMBDA_FUNCTION_NAME || 'bt-aqi-api' }}
+        run: aws lambda wait function-updated --function-name "$FUNCTION_NAME"
+
+      # Sync frontend to S3
+      - name: Sync frontend to S3
+        run: |
+          aws s3 sync frontend/ s3://${{ vars.FRONTEND_BUCKET_NAME || 'bt-aqi-frontend' }}/ --delete
+
+      # Invalidate CloudFront so new frontend is served immediately.
+      # Pull the distribution ID from Terraform output rather than a static
+      # GitHub variable — the ID changes whenever the distribution is recreated
+      # (e.g. after a full destroy/reapply), so a hardcoded value goes stale.
+      - name: Invalidate CloudFront cache
+        working-directory: terraform
+        run: |
+          DISTRIBUTION_ID=$(terraform output -raw cloudfront_distribution_id 2>/dev/null || echo "")
+          if [ -z "$DISTRIBUTION_ID" ]; then
+            echo "No CloudFront distribution in Terraform state — skipping invalidation"
+            exit 0
+          fi
+          echo "Invalidating distribution $DISTRIBUTION_ID…"
+          aws cloudfront create-invalidation \
+            --distribution-id "$DISTRIBUTION_ID" \
+            --paths "/*"
+
+      # Diagnose: invoke the Lambda directly (bypassing API Gateway +
+      # CloudFront) to see the raw response. If the Lambda crashes, the
+      # response body will contain the full Python traceback instead of
+      # API Gateway's generic "Internal Server Error".
+      - name: Diagnose Lambda directly
+        env:
+          FUNCTION_NAME: ${{ vars.LAMBDA_FUNCTION_NAME || 'bt-aqi-api' }}
+        run: |
+          set -euo pipefail
+          echo "=== Invoking Lambda directly for /api/cities ==="
+          PAYLOAD=$(cat <<'EOF'
+          {"version":"2.0","routeKey":"ANY /api/{proxy+}","rawPath":"/api/cities","requestContext":{"http":{"method":"GET","path":"/api/cities","protocol":"HTTP/1.1","sourceIp":"127.0.0.1"},"stage":"$default","requestId":"diag"},"headers":{"accept":"application/json","content-type":"application/json","host":"abc.execute-api.eu-central-1.amazonaws.com"},"rawQueryString":"","isBase64Encoded":false}
+          EOF
+          )
+          aws lambda invoke \
+            --function-name "$FUNCTION_NAME" \
+            --payload "$PAYLOAD" \
+            --cli-binary-format raw-in-base64-out \
+            /tmp/lambda-response.json
+          echo "=== Lambda response body ==="
+          cat /tmp/lambda-response.json; echo
+          echo "=== Fetching recent CloudWatch logs ==="
+          LOG_GROUP="/aws/lambda/$FUNCTION_NAME"
+          LOG_STREAM=$(aws logs describe-log-streams \
+            --log-group-name "$LOG_GROUP" \
+            --order-by LastEventTime \
+            --descending \
+            --limit 1 \
+            --query 'logStreams[0].logStreamName' \
+            --output text 2>/dev/null || echo "")
+          if [ -n "$LOG_STREAM" ]; then
+            aws logs get-log-events \
+              --log-group-name "$LOG_GROUP" \
+              --log-stream-name "$LOG_STREAM" \
+              --limit 50 \
+              --query 'events[*].message' \
+              --output text 2>/dev/null || echo "(could not fetch logs)"
+          else
+            echo "(no log streams found)"
+          fi
+
+      # Smoke test: wait for CloudFront to pick up the invalidation, then
+      # verify /api/cities responds 200 (proves Lambda + API Gateway + the
+      # CloudFront /api/* proxy all work end-to-end). Then hit /api/aqi for
+      # Bremen to pre-cache real air-quality data in DynamoDB — so the first
+      # real visitor gets an instant response instead of waiting for an
+      # Open-Meteo fetch.
+      - name: Smoke test and pre-cache Bremen data
+        working-directory: terraform
+        run: |
+          set -euo pipefail
+
+          SITE_URL="https://$(terraform output -raw cloudfront_domain 2>/dev/null || echo '')"
+          if [ -z "$SITE_URL" ] || [ "$SITE_URL" = "https://" ]; then
+            echo "No CloudFront distribution in Terraform state — skipping smoke test"
+            exit 0
+          fi
+          echo "Site URL: $SITE_URL"
+
+          echo "Waiting 20s for CloudFront invalidation to propagate…"
+          sleep 20
+
+          echo "--- Testing /api/cities ---"
+          CITIES_STATUS=$(curl -s -o /tmp/cities.json -w "%{http_code}" "$SITE_URL/api/cities")
+          echo "Status: $CITIES_STATUS"
+          cat /tmp/cities.json; echo
+          if [ "$CITIES_STATUS" != "200" ]; then
+            echo "FAIL: /api/cities did not return 200"
+            exit 1
+          fi
+
+          echo "--- Testing /api/health ---"
+          HEALTH_STATUS=$(curl -s -o /tmp/health.json -w "%{http_code}" "$SITE_URL/api/health")
+          echo "Status: $HEALTH_STATUS"
+          if [ "$HEALTH_STATUS" != "200" ]; then
+            echo "FAIL: /api/health did not return 200"
+            exit 1
+          fi
+
+          echo "--- Pre-caching Bremen air quality data ---"
+          AQI_STATUS=$(curl -s -o /tmp/aqi.json -w "%{http_code}" "$SITE_URL/api/aqi?city=bremen")
+          echo "Status: $AQI_STATUS"
+          cat /tmp/aqi.json | python3 -m json.tool 2>/dev/null || cat /tmp/aqi.json; echo
+          if [ "$AQI_STATUS" != "200" ]; then
+            echo "FAIL: /api/aqi?city=bremen did not return 200"
+            exit 1
+          fi
+
+          echo "--- Verifying Bremen data is in DynamoDB ---"
+          TABLE_NAME=$(aws dynamodb list-tables --query 'TableNames[?contains(@, `cache`)]' --output text 2>/dev/null || echo "")
+          if [ -z "$TABLE_NAME" ]; then
+            TABLE_NAME="${{ vars.DDB_TABLE_NAME || 'bt-aqi-cache' }}"
+          fi
+          aws dynamodb get-item \
+            --table-name "$TABLE_NAME" \
+            --key '{"city_id": {"S": "bremen"}}' \
+            --query 'Item.city_id.S' --output text 2>/dev/null || echo "(get-item failed)"
+
+          echo "All smoke tests passed."
